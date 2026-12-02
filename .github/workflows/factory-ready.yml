@@ -7,9 +7,13 @@ name: Send ready issue to factory
 # both, and listening to both starts the factory twice.
 # "closed": an issue that waited on this one as its blocker (and still has
 # ready) is sent again; the factory checks its other blockers itself.
+# "pull_request closed": merging a factory pull request is the approval. The
+# issue leaves review, and is closed when no ticket or human test is left.
 on:
   issues:
     types: [labeled, closed]
+  pull_request:
+    types: [closed]
 
 permissions:
   contents: read
@@ -18,6 +22,7 @@ jobs:
   notify:
     # Only these people may start the factory and spend the agent subscription.
     if: >-
+      github.event_name == 'issues' &&
       contains(fromJSON('["JoacimWall"]'), github.actor) &&
       ((github.event.action == 'labeled' && github.event.label.name == 'ready' && github.event.issue.state == 'open') ||
        github.event.action == 'closed')
@@ -63,3 +68,29 @@ jobs:
               [ "$active" = "0" ] && exit 0
               sleep 120
             done' > /dev/null 2>&1 &
+
+  merged:
+    if: >-
+      github.event_name == 'pull_request' && github.event.pull_request.merged &&
+      contains(fromJSON('["JoacimWall"]'), github.actor) &&
+      (startsWith(github.event.pull_request.head.ref, 'spec/') || startsWith(github.event.pull_request.head.ref, 'factory/issue-'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Take the issue out of review
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_GITHUB_TOKEN }}
+          REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          # spec/<n>-<slug> or <branch prefix><n>
+          number=$(echo "${REF#spec/}" | sed -E 's#^factory/issue-##; s#^([0-9]+).*#\1#')
+          case "$number" in ''|*[!0-9]*) echo "No issue number in $REF"; exit 0 ;; esac
+          repo="$GITHUB_REPOSITORY"
+          gh issue edit "$number" --repo "$repo" --remove-label "factory:review" || true
+          open=$(gh api "repos/$repo/issues/$number/sub_issues" --paginate --jq '.[] | select(.state == "open") | .number' | wc -l | tr -d ' ')
+          human=$(gh issue view "$number" --repo "$repo" --json labels --jq '[.labels[].name] | index("factory:human-test") != null')
+          if [ "$open" = 0 ] && [ "$human" = false ]; then
+            gh issue close "$number" --repo "$repo" --reason completed \
+              --comment "Merged in ${{ github.event.pull_request.html_url }}; nothing left, so the factory closes this issue."
+          else
+            echo "#$number stays open: $open open ticket(s), human test: $human"
+          fi
